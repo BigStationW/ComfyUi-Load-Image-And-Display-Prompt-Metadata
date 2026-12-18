@@ -393,193 +393,111 @@ async function updatePromptsFromImage(filename, node) {
     }
 }
 
+function hookImageWidget(node, tag, acceptTypes) {
+    const imageWidget = node.widgets?.find(w => w.name === "image");
+    if (!imageWidget) return;
+    
+    let coreCallback = imageWidget.callback;
+
+    const hooked = function (...args) {
+        let result;
+
+        // 1) Core behaviour FIRST, so the preview always updates.
+        try {
+            result = coreCallback?.apply(this, args);
+        } catch (e) {
+            logError(`[${tag}] Core image callback failed:`, e);
+        }
+
+        // 2) Our own work afterwards. A failure here can never break the preview.
+        try {
+            const name = typeof args[0] === "string" ? args[0] : imageWidget.value;
+            if (name) updatePromptsFromImage(name, node);
+        } catch (e) {
+            logError(`[${tag}] Prompt update failed:`, e);
+        }
+
+        return result;
+    };
+
+    Object.defineProperty(imageWidget, "callback", {
+        configurable: true,
+        enumerable: true,
+        get() { return hooked; },
+        set(fn) { if (fn !== hooked) coreCallback = fn; },
+    });
+
+    // If there's already a default image value, load its metadata
+    if (imageWidget.value) {
+        setTimeout(() => updatePromptsFromImage(imageWidget.value, node), 100);
+    }
+
+    // Custom upload button
+    const uploadWidget = node.widgets.find(w => w.type === "button");
+    if (uploadWidget) {
+        uploadWidget.callback = () => {
+            const fileInput = document.createElement("input");
+            fileInput.type = "file";
+            fileInput.accept = acceptTypes;
+            fileInput.style.display = "none";
+            document.body.appendChild(fileInput);
+
+            fileInput.onchange = async (e) => {
+                if (!e.target.files.length) {
+                    document.body.removeChild(fileInput);
+                    return;
+                }
+                const file = e.target.files[0];
+                const formData = new FormData();
+                formData.append("image", file);
+                formData.append("overwrite", "true");
+
+                try {
+                    const response = await api.fetchApi("/upload/image", {
+                        method: "POST",
+                        body: formData
+                    });
+                    if (response.ok) {
+                        const data = await response.json();
+                        imageWidget.value = data.name;
+                        // Goes through the hooked callback: preview + prompts
+                        imageWidget.callback?.(data.name);
+                    } else {
+                        logError(`[${tag}] Upload failed:`, response.statusText);
+                    }
+                } catch (error) {
+                    logError(`[${tag}] Upload error:`, error);
+                } finally {
+                    document.body.removeChild(fileInput);
+                }
+            };
+            fileInput.click();
+        };
+    }
+}
+
 app.registerExtension({
     name: "testt.LoadImageX",
-    async beforeRegisterNodeDef(nodeType, nodeData, app) {
-        if (nodeData.name === "LoadImageX") {
-            const onNodeCreated = nodeType.prototype.onNodeCreated;
-
-            nodeType.prototype.onNodeCreated = function() {
-                const r = onNodeCreated ? onNodeCreated.apply(this, arguments) : undefined;
-                const self = this;
-                
-                const imageWidget = this.widgets.find(w => w.name === "image");
-                if (!imageWidget) return r;
-
-                // Store the original callback
-                const originalCallback = imageWidget.callback;
-                
-                // Override the callback to handle both value change and preview update
-                imageWidget.callback = function(value) {
-                    if (value) {
-                        // Update prompts from metadata
-                        updatePromptsFromImage(value, self);
-                        
-                        // Trigger the node to update its outputs
-                        // This is important for the preview to update
-                        if (self.graph) {
-                            self.graph.runStep();
-                        }
-                    }
-                    
-                    // Call original callback if it exists
-                    if (originalCallback) {
-                        return originalCallback.apply(this, arguments);
-                    }
-                };
-
-                // If there's already a default image value, load its metadata
-                if (imageWidget.value) {
-                    // Use setTimeout to ensure the node is fully initialized
-                    setTimeout(() => {
-                        updatePromptsFromImage(imageWidget.value, self);
-                    }, 100);
-                }
-
-                // Handle the upload button
-                const uploadWidget = this.widgets.find(w => w.type === "button");
-                if (uploadWidget) {
-                    uploadWidget.callback = () => {
-                        const fileInput = document.createElement("input");
-                        fileInput.type = "file";
-                        fileInput.accept = "image/png,image/jpeg,image/webp";
-                        fileInput.style.display = "none";
-                        document.body.appendChild(fileInput);
-
-                        fileInput.onchange = async (e) => {
-                            if (!e.target.files.length) {
-                                document.body.removeChild(fileInput);
-                                return;
-                            }
-                            const file = e.target.files[0];
-                            const formData = new FormData();
-                            formData.append("image", file);
-                            formData.append("overwrite", "true");
-                            
-                            try {
-                                const response = await api.fetchApi("/upload/image", { 
-                                    method: "POST", 
-                                    body: formData 
-                                });
-                                if (response.ok) {
-                                    const data = await response.json();
-                                    // Update the widget value
-                                    imageWidget.value = data.name;
-                                    // Trigger the callback to update prompts and preview
-                                    if (imageWidget.callback) {
-                                        imageWidget.callback(data.name);
-                                    }
-                                } else {
-                                    logError("[LoadImageX] Upload failed:", response.statusText);
-                                }
-                            } catch (error) {
-                                logError("[LoadImageX] Upload error:", error);
-                            } finally {
-                                document.body.removeChild(fileInput);
-                            }
-                        };
-                        fileInput.click();
-                    };
-                }
-                
-                return r;
-            };
-        }
+    async beforeRegisterNodeDef(nodeType, nodeData) {
+        if (nodeData.name !== "LoadImageX") return;
+        const onNodeCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            const r = onNodeCreated ? onNodeCreated.apply(this, arguments) : undefined;
+            hookImageWidget(this, "LoadImageX", "image/png,image/jpeg,image/webp");
+            return r;
+        };
     }
 });
 
-// NEW: OnlyLoadImagesWithMetadata extension
 app.registerExtension({
     name: "testt.OnlyLoadImagesWithMetadata",
-    async beforeRegisterNodeDef(nodeType, nodeData, app) {
-        if (nodeData.name === "OnlyLoadImagesWithMetadata") {
-            const onNodeCreated = nodeType.prototype.onNodeCreated;
-
-            nodeType.prototype.onNodeCreated = function() {
-                const r = onNodeCreated ? onNodeCreated.apply(this, arguments) : undefined;
-                const self = this;
-                
-                const imageWidget = this.widgets.find(w => w.name === "image");
-                if (!imageWidget) return r;
-
-                // Store the original callback
-                const originalCallback = imageWidget.callback;
-                
-                // Override the callback to handle both value change and preview update
-                imageWidget.callback = function(value) {
-                    if (value) {
-                        // Update prompts from metadata
-                        updatePromptsFromImage(value, self);
-                        
-                        // Trigger the node to update its outputs
-                        // This is important for the preview to update
-                        if (self.graph) {
-                            self.graph.runStep();
-                        }
-                    }
-                    
-                    // Call original callback if it exists
-                    if (originalCallback) {
-                        return originalCallback.apply(this, arguments);
-                    }
-                };
-
-                // If there's already a default image value, load its metadata
-                if (imageWidget.value) {
-                    // Use setTimeout to ensure the node is fully initialized
-                    setTimeout(() => {
-                        updatePromptsFromImage(imageWidget.value, self);
-                    }, 100);
-                }
-
-                // Handle the upload button
-                const uploadWidget = this.widgets.find(w => w.type === "button");
-                if (uploadWidget) {
-                    uploadWidget.callback = () => {
-                        const fileInput = document.createElement("input");
-                        fileInput.type = "file";
-                        fileInput.accept = ".png";
-                        fileInput.style.display = "none";
-                        document.body.appendChild(fileInput);
-
-                        fileInput.onchange = async (e) => {
-                            if (!e.target.files.length) {
-                                document.body.removeChild(fileInput);
-                                return;
-                            }
-                            const file = e.target.files[0];
-                            const formData = new FormData();
-                            formData.append("image", file);
-                            formData.append("overwrite", "true");
-                            
-                            try {
-                                const response = await api.fetchApi("/upload/image", { 
-                                    method: "POST", 
-                                    body: formData 
-                                });
-                                if (response.ok) {
-                                    const data = await response.json();
-                                    // Update the widget value
-                                    imageWidget.value = data.name;
-                                    // Trigger the callback to update prompts and preview
-                                    if (imageWidget.callback) {
-                                        imageWidget.callback(data.name);
-                                    }
-                                } else {
-                                    logError("[OnlyLoadImagesWithMetadata] Upload failed:", response.statusText);
-                                }
-                            } catch (error) {
-                                logError("[OnlyLoadImagesWithMetadata] Upload error:", error);
-                            } finally {
-                                document.body.removeChild(fileInput);
-                            }
-                        };
-                        fileInput.click();
-                    };
-                }
-                
-                return r;
-            };
-        }
+    async beforeRegisterNodeDef(nodeType, nodeData) {
+        if (nodeData.name !== "OnlyLoadImagesWithMetadata") return;
+        const onNodeCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            const r = onNodeCreated ? onNodeCreated.apply(this, arguments) : undefined;
+            hookImageWidget(this, "OnlyLoadImagesWithMetadata", ".png");
+            return r;
+        };
     }
 });
